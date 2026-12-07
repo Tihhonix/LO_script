@@ -539,6 +539,9 @@ class PickDecisions:
     объект. CLI подставляет свой — с вопросами по каждому товару.
     """
 
+    def before_request(self, method: str, params: dict) -> None:
+        """Пошаговый режим может остановить сборку до отправки запроса."""
+
     def remove_reason(self, task: PickTask) -> str | None:
         """Убрать позицию из заказа? None — собирать, иначе id причины."""
         return None
@@ -575,6 +578,10 @@ class PickingClient(PickerRpc):
     def __init__(self, cfg):
         super().__init__(cfg)
         self.partial_targets: dict[tuple, PickTask] = {}
+
+    def _attempt(self, method: str, body: dict, headers: dict):
+        self.decisions.before_request(method, body["params"])
+        return super()._attempt(method, body, headers)
 
     def remember_own_needs(self, payload: object) -> None:
         """Обновляет признаки собственных нужд и ВСД из ответа, если они там есть."""
@@ -636,6 +643,7 @@ class PickingClient(PickerRpc):
             store = task.store_id or self.cfg.goods_store_id
             goods = GoodsClient(self.cfg)
             try:
+                self.decisions.before_request("goods/item", {"storeId": store, "sku": task.sku})
                 cards[task.sku] = goods.card(store, task.sku)
             except GoodsError as exc:
                 log.warning("Goods не отдал карточку %s (%s) — группа марки и признак "
@@ -1247,6 +1255,7 @@ def _pick_task(client: PickingClient, order_id: str, task: PickTask,
 
     if task.weight:
         # Весовому нужен ШК с граммовкой, и только потом обычная ветка
+        client.decisions.before_request("goods/item", {"storeId": task.store_id, "sku": task.sku})
         _prepare_weight_barcode(goods or GoodsClient(client.cfg), task)
 
     if task.batch_marking_assembly is True:

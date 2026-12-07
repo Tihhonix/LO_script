@@ -3790,3 +3790,29 @@ def test_partial_weight_registers_shortage_before_sap(cfg, monkeypatch):
     assert reason == ("orderUpdate", {"order": {"id": "order", "items": [
         {"sku": "015182", "missingReasonId": "3", "missingReasonComment": ""}]}})
     assert validate[0] == "sapValidate"
+
+
+def test_step_mode_confirms_sap_and_can_stop_before_retry(cfg, monkeypatch):
+    from lo_api.cli import order as cli
+    from lo_api.picking import PickingClient
+
+    args = cli.build_parser().parse_args([])
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    answers = iter(["3", "1", "2"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert cli.choose_pick_mode(args) == "step"
+
+    cfg.retry_backoff = 0
+    cfg.workshift_retry_attempts = 2
+    client = PickingClient(cfg)
+    client.decisions = cli.StepDecisions()
+    sent = []
+
+    def post(url, json, **kwargs):
+        sent.append(json["method"])
+        return _resp(500, {"error": {"message": "timeout"}})
+
+    monkeypatch.setattr(client.session, "post", post)
+    with pytest.raises(SystemExit, match="перед отправкой sapValidate"):
+        client.sap_validate("123")
+    assert sent == ["sapValidate"]

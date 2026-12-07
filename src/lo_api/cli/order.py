@@ -410,9 +410,11 @@ def open_workshift(cfg: Settings, args: argparse.Namespace) -> None:
         shift.close()
 
 
-def login_picker(cfg: Settings) -> PickingClient:
+def login_picker(cfg: Settings, decisions: PickDecisions | None = None) -> PickingClient:
     """Вошедший клиент сборщика. Закрывать его — дело вызывающего."""
     picker = PickingClient(cfg)
+    if decisions is not None:
+        picker.decisions = decisions
     try:
         picker.require_credentials(cfg.picker_login, cfg.picker_password, "LO_PICKER")
         picker.login(cfg.picker_login, cfg.picker_password)
@@ -439,16 +441,17 @@ def choose_pick_mode(args: argparse.Namespace) -> str:
     открытый заказ, он соберётся в том же режиме.
     """
     if args.pick_mode:
-        if args.pick_mode == "ask" and not _interactive():
-            raise SystemExit("✗ --pick-mode ask требует терминала: вопросы задать некому")
+        if args.pick_mode in ("ask", "step") and not _interactive():
+            raise SystemExit(f"✗ --pick-mode {args.pick_mode} требует интерактивного терминала")
         return args.pick_mode
     if not _interactive() or args.yes:
         args.pick_mode = "auto"
     else:
-        args.pick_mode = ["auto", "ask"][_choose(
+        args.pick_mode = ["auto", "ask", "step"][_choose(
             "Как собирать заказ?",
             ["Автоматически — партии и марки по настройкам стенда",
-             "С вопросами по каждому товару — собрать или убрать, партии вручную"])]
+             "С вопросами по каждому товару — собрать или убрать, партии вручную",
+             "Пошагово"])]
     return args.pick_mode
 
 
@@ -580,6 +583,16 @@ class AskDecisions(PickDecisions):
         return specs
 
 
+class StepDecisions(AskDecisions):
+    def before_request(self, method: str, params: dict) -> None:
+        if method != "authTokenGet" and params:
+            print(json.dumps(params, ensure_ascii=False, indent=2))
+        title = ("Отправить заказ на проверку в SAP (sapValidate)?"
+                 if method == "sapValidate" else f"Отправить запрос {method}?")
+        if _choose(title, ["Отправить", "Остановиться"]) == 1:
+            raise SystemExit(f"Остановлено перед отправкой {method}")
+
+
 def pick_resolving_open_order(picker: PickingClient, order_id: str,
                               args: argparse.Namespace) -> str:
     """Сборка, которая умеет разобраться с другим открытым заказом сборщика.
@@ -663,11 +676,13 @@ def pick_and_deliver(cfg: Settings, order_id: str, args: argparse.Namespace,
     режим сборки логинится раньше — проверить, назначен ли заказ.
     """
     own = picker is None
-    picker = picker or login_picker(cfg)
+    mode = choose_pick_mode(args)
+    decisions = {"auto": PickDecisions, "ask": AskDecisions, "step": StepDecisions}[mode]()
+    picker = picker or login_picker(cfg, decisions)
     # Сборщик нужен до самого конца: если маршрут курьера держит чужой
     # несобранный заказ, дособирать или отменять его будет он
     try:
-        picker.decisions = AskDecisions() if choose_pick_mode(args) == "ask" else PickDecisions()
+        picker.decisions = decisions
         outcome = pick_resolving_open_order(picker, order_id, args)
         print(f"✓ Заказ {order_id} собран")
         # Миссию читаем сборщиком: иначе ради самовывоза пришлось бы входить
@@ -697,6 +712,7 @@ def deliver_resolving_route(cfg: Settings, picker: PickingClient, order_id: str,
     уже собранный заказ застревает в ASSEMBLE_COMPLETE.
     """
     courier = PickingClient(cfg)
+    courier.decisions = picker.decisions
     try:
         courier.require_credentials(cfg.courier_login, cfg.courier_password, "LO_COURIER")
         courier.login(cfg.courier_login, cfg.courier_password)
@@ -1654,10 +1670,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "делается по умолчанию)")
     pick.add_argument("--no-deliver", dest="deliver", action="store_false",
                       help="остановиться на собранном заказе, курьера не звать")
-    pick.add_argument("--pick-mode", choices=["auto", "ask"],
+    pick.add_argument("--pick-mode", choices=["auto", "ask", "step"],
                       help="auto — собрать всё автоматически; ask — по каждому товару "
                            "спросить, собирать или убирать, и ввести партии вручную. "
-                           "Без флага спрашивается")
+                           "step — подтверждать каждый запрос. Без флага спрашивается")
     pick.add_argument("--open-order", choices=["finish", "cancel"],
                       help="что делать с чужим незаконченным заказом, который мешает: "
                            "открытым у сборщика или несобранным в маршруте курьера. "
